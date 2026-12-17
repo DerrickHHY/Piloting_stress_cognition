@@ -1,0 +1,378 @@
+---
+title: "Sensitivity Analysis"
+subtitle: "Alternative structures, cognitive-variable sets, and stage ranges"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+---
+
+```{r setup, include=FALSE}
+if (!requireNamespace("pacman", quietly = TRUE)) install.packages("pacman")
+pacman::p_load(
+  here, dplyr, tidyr, lme4, lmerTest, knitr,
+  future, future.apply
+)
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE)
+options(contrasts = c("contr.treatment", "contr.poly"))
+```
+
+## 1. 敏感性分析设定
+
+- 主要 DV：`path_rmse`；次要 DV：`normalize_deviation`
+- 四个认知变量：`N_Block`、`N_dual_condi`、`N_sing_condi`、`S_condi`
+- 结构敏感性：A、B、C、D、E、F
+- 认知变量敏感性：结构 C 下比较 four（四变量）与 two（`N_Block` + `N_dual_condi`）
+- stage 范围敏感性：结构 C 下比较 all、`pre_wp3`、`post_wp3`
+- `G`（仅随机截距）不作为正式敏感性模型，因为省略随机斜率会低估 SE；需要时可加入 `SENS_STRUCTURES` 手动运行
+
+结构定义：
+
+| 结构 | 固定效应 | 随机斜率 |
+|---|---|---|
+| A | `session_num + is_hard + stage + session×N + is_hard×N + stage×N`，无 `is_hard×stage` | `session_num`, `is_hard`, `stage` |
+| B | `session_num + is_hard + stage + is_hard×N` | `session_num`, `is_hard` |
+| C | `session_num + is_hard×stage + is_hard×N + stage×N` | `session_num`, `is_hard`, `stage` |
+| D | `session_num + is_hard×stage + session×N + is_hard×N + stage×N` | `session_num`, `is_hard`, `stage` |
+| E | `session_num + is_hard + stage + is_hard×N` | `session_num`, `is_hard`, `stage` |
+| F | `session_num + is_hard + is_hard×N` | `session_num`, `is_hard` |
+
+```{r switches}
+DVS <- c(primary = "path_rmse", secondary = "normalize_deviation")
+KEY_VARS <- c("N_Block", "N_dual_condi")
+SENS_STRUCTURES <- c("A", "B", "C", "D", "E", "F")
+N_WORKERS <- 6
+```
+
+## 2. 数据准备
+
+```{r data-prep}
+data_path <- here::here("Final_data", "ft_data_long_cutting_distance.csv")
+if (!file.exists(data_path)) stop("找不到数据文件：", data_path)
+
+df <- read.csv(data_path, stringsAsFactors = FALSE)
+key_cols <- c("path_rmse", "jerk", "jerk_HP", "jerk_LP",
+              "normalize_deviation", "alt_deviation")
+abnormal_vals <- c(77777, 777778, 777779, 888, 777, 999)
+abnormal_rows <- apply(df[key_cols], 1, function(row) any(row %in% abnormal_vals))
+df_clean <- df[!abnormal_rows, ]
+
+df_clean <- df_clean %>%
+  filter(ID != "N20") %>%
+  mutate(
+    session_num = case_when(
+      ID %in% c("N15", "N30", "N35") ~ NA_real_,
+      action == "L1" ~ 1,
+      action == "L2" ~ 2,
+      action == "L3" ~ 3,
+      action == "T1" ~ 4,
+      action == "T2" ~ 5,
+      TRUE ~ NA_real_
+    )
+  ) %>%
+  mutate(
+    session_num = case_when(
+      ID == "N15" & action == "L2" ~ 1,
+      ID == "N15" & action == "L3" ~ 2,
+      ID == "N15" & action == "L4" ~ 3,
+      ID == "N30" & action == "L2" ~ 1,
+      ID == "N30" & action == "L3" ~ 2,
+      ID == "N30" & action == "L4" ~ 3,
+      ID == "N35" & action == "L2" ~ 1,
+      ID == "N35" & action == "L3" ~ 2,
+      ID == "N35" & action == "L5" ~ 3,
+      action == "T1" ~ 4,
+      action == "T2" ~ 5,
+      TRUE ~ session_num
+    )
+  )
+
+ids_na <- unique(df_clean$ID[is.na(df_clean$session_num)])
+df_clean <- df_clean %>%
+  mutate(
+    session_num = case_when(
+      !(ID %in% ids_na) ~ session_num,
+      ID %in% ids_na & action == "L1" ~ 0,
+      ID %in% ids_na & action == "L2" ~ 1,
+      ID %in% ids_na & action == "L3" ~ 2,
+      ID %in% ids_na & action == "L4" ~ 3,
+      ID %in% ids_na & action == "L5" ~ 4,
+      ID %in% ids_na & action == "L6" ~ 5,
+      TRUE ~ session_num
+    )
+  )
+
+flight_data <- df_clean
+flight_data$is_hard <- ifelse(flight_data$action == "T2", 1, 0)
+for (v in c("path_rmse", "jerk", "jerk_HP", "jerk_LP",
+            "normalize_deviation", "alt_deviation")) {
+  flight_data[[v]] <- log(flight_data[[v]])
+}
+
+all_stages <- c("WP0.5_WP1", "WP1_WP2", "WP2_WP3", "WP3_WP4",
+                "WP4_WP5", "WP5_WP6", "WP6_WP6.5")
+pre_stages <- c("WP0.5_WP1", "WP1_WP2", "WP2_WP3")
+post_stages <- c("WP3_WP4", "WP4_WP5", "WP5_WP6", "WP6_WP6.5")
+
+df_DB_re <- read.csv(here::here("RE_results", "NBack_re.csv"),
+                     stringsAsFactors = FALSE)
+df_ST_re <- read.csv(here::here("RE_results", "Stroop_re.csv"),
+                     stringsAsFactors = FALSE)
+
+prep_scope <- function(stages) {
+  flight_data %>%
+    filter(stage %in% stages) %>%
+    left_join(df_DB_re, by = "ID") %>%
+    left_join(df_ST_re, by = "ID") %>%
+    mutate(stage = factor(stage, levels = stages))
+}
+
+datasets <- list(
+  all = prep_scope(all_stages),
+  pre_wp3 = prep_scope(pre_stages),
+  post_wp3 = prep_scope(post_stages)
+)
+
+cat("全stage:", nrow(datasets$all), "行；pre:", nrow(datasets$pre_wp3),
+    "行；post:", nrow(datasets$post_wp3), "行\n")
+```
+
+## 3. 模型定义
+
+```{r model-def}
+structure_specs <- list(
+  A = list(
+    fixed = c("session_num", "is_hard", "stage",
+              "session_num*N", "is_hard*N", "stage*N"),
+    random = "(1 + session_num + is_hard + stage | ID)"
+  ),
+  B = list(
+    fixed = c("session_num", "is_hard", "stage", "is_hard*N"),
+    random = "(1 + session_num + is_hard | ID)"
+  ),
+  C = list(
+    fixed = c("session_num", "is_hard*stage", "is_hard*N", "stage*N"),
+    random = "(1 + session_num + is_hard + stage | ID)"
+  ),
+  D = list(
+    fixed = c("session_num", "is_hard*stage",
+              "session_num*N", "is_hard*N", "stage*N"),
+    random = "(1 + session_num + is_hard + stage | ID)"
+  ),
+  E = list(
+    fixed = c("session_num", "is_hard", "stage", "is_hard*N"),
+    random = "(1 + session_num + is_hard + stage | ID)"
+  ),
+  F = list(
+    fixed = c("session_num", "is_hard", "is_hard*N"),
+    random = "(1 + session_num + is_hard | ID)"
+  ),
+  G = list(
+    fixed = c("session_num", "is_hard*stage", "is_hard*N", "stage*N"),
+    random = "(1 | ID)"
+  )
+)
+
+structure_labels <- c(
+  A = "A: certain-stage full",
+  B = "B: certain-stage minimal",
+  C = "C: stage-interaction (main)",
+  D = "D: full combined",
+  E = "E: stage-additive",
+  F = "F: session-only minimal"
+)
+
+cog_sets <- list(
+  four = c("N_Block", "N_dual_condi", "N_sing_condi", "S_condi"),
+  two = c("N_Block", "N_dual_condi")
+)
+
+expand_N_term <- function(term, vars) {
+  if (term == "session_num*N") return(paste0("session_num*", vars))
+  if (term == "is_hard*N") return(paste0("is_hard*", vars))
+  if (term == "stage*N") return(paste0("stage*", vars))
+  term
+}
+
+make_formula <- function(dv, structure, set_name) {
+  spec <- structure_specs[[structure]]
+  vars <- cog_sets[[set_name]]
+  fixed <- unique(unlist(lapply(spec$fixed, expand_N_term, vars = vars)))
+  rhs <- paste(c(fixed, spec$random), collapse = " + ")
+  as.formula(paste(dv, "~", rhs))
+}
+```
+
+## 4. 任务与拟合
+
+```{r fit}
+main_counts <- expand.grid(
+  structure = SENS_STRUCTURES, DV = unname(DVS),
+  set = "four", scope = "all",
+  stringsAsFactors = FALSE
+) %>% mutate(kind = "structure")
+
+two_var_tasks <- expand.grid(
+  structure = "C", DV = unname(DVS),
+  set = "two", scope = "all",
+  stringsAsFactors = FALSE
+) %>% mutate(kind = "cognitive")
+
+stage_tasks <- expand.grid(
+  structure = "C", DV = unname(DVS),
+  set = "four", scope = c("pre_wp3", "post_wp3"),
+  stringsAsFactors = FALSE
+) %>% mutate(kind = "stage")
+
+tasks <- bind_rows(main_counts, two_var_tasks, stage_tasks) %>%
+  mutate(formula = mapply(make_formula, DV, structure, set, SIMPLIFY = FALSE))
+
+fit_one <- function(dv, structure, set_name, kind, scope, dat, formula, key_vars) {
+  suppressPackageStartupMessages({
+    library(lme4)
+    library(lmerTest)
+  })
+  m <- tryCatch(
+    lmer(formula, data = dat, REML = TRUE,
+         control = lmerControl(optimizer = "bobyqa",
+                               optCtrl = list(maxfun = 2e5))),
+    error = function(e) e
+  )
+  if (inherits(m, "error")) {
+    return(data.frame(
+      DV = dv, structure = structure, set = set_name, kind = kind, scope = scope,
+      term = paste0("is_hard:", key_vars),
+      estimate = NA_real_, std.error = NA_real_, df = NA_real_,
+      t.value = NA_real_, p.value = NA_real_,
+      nobs = NA_integer_, n_ID = NA_integer_, singular = NA,
+      error = conditionMessage(m),
+      stringsAsFactors = FALSE
+    ))
+  }
+  s <- summary(m)$coefficients
+  terms <- intersect(paste0("is_hard:", key_vars), rownames(s))
+  data.frame(
+    DV = dv, structure = structure, set = set_name, kind = kind, scope = scope,
+    term = terms,
+    estimate = s[terms, "Estimate"],
+    std.error = s[terms, "Std. Error"],
+    df = s[terms, "df"],
+    t.value = s[terms, "t value"],
+    p.value = s[terms, "Pr(>|t|)"],
+    nobs = nobs(m), n_ID = length(unique(m@frame$ID)),
+    singular = isSingular(m), error = NA_character_,
+    stringsAsFactors = FALSE
+  )
+}
+
+fit_task <- function(i, tasks, datasets, fit_one, key_vars) {
+  fit_one(
+    dv = tasks$DV[i],
+    structure = tasks$structure[i],
+    set_name = tasks$set[i],
+    kind = tasks$kind[i],
+    scope = tasks$scope[i],
+    dat = datasets[[tasks$scope[i]]],
+    formula = tasks$formula[[i]],
+    key_vars = key_vars
+  )
+}
+
+if (N_WORKERS > 1) {
+  future::plan(future::multisession, workers = N_WORKERS)
+} else {
+  future::plan(future::sequential)
+}
+res_list <- future.apply::future_lapply(
+  seq_len(nrow(tasks)),
+  fit_task,
+  tasks = tasks,
+  datasets = datasets,
+  fit_one = fit_one,
+  key_vars = KEY_VARS,
+  future.packages = c("lme4", "lmerTest"),
+  future.seed = TRUE
+)
+future::plan(future::sequential)
+
+res <- bind_rows(res_list)
+dir.create("analysis_outputs", showWarnings = FALSE)
+write.csv(res, file.path("analysis_outputs", "sensitivity_key_interactions.csv"),
+          row.names = FALSE)
+
+status <- res %>%
+  distinct(kind, DV, structure, set, scope, nobs, n_ID, singular, error)
+knitr::kable(status, caption = "模型运行状态")
+```
+
+## 5. 结构敏感性
+
+```{r structure-sensitivity}
+fmt_p <- function(p) {
+  ifelse(is.na(p), "NA",
+         ifelse(p < .001, "<.001", sub("^0", "", sprintf("%.3f", p))))
+}
+
+res_key <- res %>%
+  mutate(cell = sprintf("%.3f (p = %s)", estimate, fmt_p(p.value)))
+
+make_structure_table <- function(var) {
+  d <- res_key %>%
+    filter(kind == "structure", term == paste0("is_hard:", var)) %>%
+    mutate(structure = unname(structure_labels[structure])) %>%
+    select(structure, DV, cell) %>%
+    tidyr::pivot_wider(names_from = DV, values_from = cell)
+  d <- d[match(unname(structure_labels[SENS_STRUCTURES]), d$structure), ,
+         drop = FALSE]
+  names(d) <- c("Structure", "path_rmse (primary)", "normalize_deviation (secondary)")
+  d
+}
+
+cat("\n\n### is_hard × N_Block\n\n")
+print(knitr::kable(make_structure_table("N_Block"), align = "l"))
+
+cat("\n\n### is_hard × N_dual_condi\n\n")
+print(knitr::kable(make_structure_table("N_dual_condi"), align = "l"))
+```
+
+## 6. 认知变量数量敏感性（结构 C）
+
+```{r cognitive-sensitivity}
+make_cognitive_table <- function(var) {
+  d <- res_key %>%
+    filter(structure == "C", scope == "all", kind %in% c("structure", "cognitive"),
+           term == paste0("is_hard:", var)) %>%
+    select(DV, set, cell) %>%
+    tidyr::pivot_wider(names_from = set, values_from = cell)
+  d <- d[, c("DV", "four", "two"), drop = FALSE]
+  names(d) <- c("DV", "four cognitive variables", "two cognitive variables")
+  d
+}
+
+cat("\n\n### is_hard × N_Block\n\n")
+print(knitr::kable(make_cognitive_table("N_Block"), align = "l"))
+
+cat("\n\n### is_hard × N_dual_condi\n\n")
+print(knitr::kable(make_cognitive_table("N_dual_condi"), align = "l"))
+```
+
+## 7. stage 范围敏感性（结构 C）
+
+```{r stage-sensitivity}
+make_stage_table <- function(var) {
+  d <- res_key %>%
+    filter(structure == "C", set == "four", kind %in% c("structure", "stage"),
+           term == paste0("is_hard:", var)) %>%
+    select(DV, scope, cell) %>%
+    tidyr::pivot_wider(names_from = scope, values_from = cell)
+  d <- d[, c("DV", "all", "pre_wp3", "post_wp3"), drop = FALSE]
+  names(d) <- c("DV", "all stages", "before WP3", "after WP3")
+  d
+}
+
+cat("\n\n### is_hard × N_Block\n\n")
+print(knitr::kable(make_stage_table("N_Block"), align = "l"))
+
+cat("\n\n### is_hard × N_dual_condi\n\n")
+print(knitr::kable(make_stage_table("N_dual_condi"), align = "l"))
+```

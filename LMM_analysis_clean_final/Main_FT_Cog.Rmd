@@ -1,0 +1,208 @@
+---
+title: "Main FT Cog"
+subtitle: "C structure; primary DV: path_rmse; secondary DV: normalize_deviation"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+---
+
+```{r setup, include=FALSE}
+if (!requireNamespace("pacman", quietly = TRUE)) install.packages("pacman")
+pacman::p_load(here, dplyr, tidyr, lme4, lmerTest, knitr)
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE)
+options(contrasts = c("contr.treatment", "contr.poly"))
+```
+
+## 1. 主要分析设定
+
+- 结构：C（stage-interaction）
+- 主要 DV：`path_rmse`
+- 次要 DV：`normalize_deviation`
+- 认知变量：`N_Block`、`N_dual_condi`、`N_sing_condi`、`S_condi`
+- session：L1~T2
+- stage：全部 7 个 stage（`WP0.5_WP1` 到 `WP6_WP6.5`）
+
+模型：
+
+```text
+DV ~ session_num + is_hard * stage
+     + is_hard * (N_Block + N_dual_condi + N_sing_condi + S_condi)
+     + stage * (N_Block + N_dual_condi + N_sing_condi + S_condi)
+     + (1 + session_num + is_hard + stage | ID)
+```
+
+```{r switches}
+DVS <- c(primary = "path_rmse", secondary = "normalize_deviation")
+COG_VARS <- c("N_Block", "N_dual_condi", "N_sing_condi", "S_condi")
+```
+
+## 2. 数据准备
+
+```{r data-prep}
+data_path <- here::here("Final_data", "ft_data_long_cutting_distance.csv")
+if (!file.exists(data_path)) stop("找不到数据文件：", data_path)
+
+df <- read.csv(data_path, stringsAsFactors = FALSE)
+key_cols <- c("path_rmse", "jerk", "jerk_HP", "jerk_LP",
+              "normalize_deviation", "alt_deviation")
+abnormal_vals <- c(77777, 777778, 777779, 888, 777, 999)
+abnormal_rows <- apply(df[key_cols], 1, function(row) any(row %in% abnormal_vals))
+df_clean <- df[!abnormal_rows, ]
+
+df_clean <- df_clean %>%
+  filter(ID != "N20") %>%
+  mutate(
+    session_num = case_when(
+      ID %in% c("N15", "N30", "N35") ~ NA_real_,
+      action == "L1" ~ 1,
+      action == "L2" ~ 2,
+      action == "L3" ~ 3,
+      action == "T1" ~ 4,
+      action == "T2" ~ 5,
+      TRUE ~ NA_real_
+    )
+  ) %>%
+  mutate(
+    session_num = case_when(
+      ID == "N15" & action == "L2" ~ 1,
+      ID == "N15" & action == "L3" ~ 2,
+      ID == "N15" & action == "L4" ~ 3,
+      ID == "N30" & action == "L2" ~ 1,
+      ID == "N30" & action == "L3" ~ 2,
+      ID == "N30" & action == "L4" ~ 3,
+      ID == "N35" & action == "L2" ~ 1,
+      ID == "N35" & action == "L3" ~ 2,
+      ID == "N35" & action == "L5" ~ 3,
+      action == "T1" ~ 4,
+      action == "T2" ~ 5,
+      TRUE ~ session_num
+    )
+  )
+
+ids_na <- unique(df_clean$ID[is.na(df_clean$session_num)])
+df_clean <- df_clean %>%
+  mutate(
+    session_num = case_when(
+      !(ID %in% ids_na) ~ session_num,
+      ID %in% ids_na & action == "L1" ~ 0,
+      ID %in% ids_na & action == "L2" ~ 1,
+      ID %in% ids_na & action == "L3" ~ 2,
+      ID %in% ids_na & action == "L4" ~ 3,
+      ID %in% ids_na & action == "L5" ~ 4,
+      ID %in% ids_na & action == "L6" ~ 5,
+      TRUE ~ session_num
+    )
+  )
+
+flight_data <- df_clean
+flight_data$is_hard <- ifelse(flight_data$action == "T2", 1, 0)
+
+for (v in c("path_rmse", "jerk", "jerk_HP", "jerk_LP",
+            "normalize_deviation", "alt_deviation")) {
+  flight_data[[v]] <- log(flight_data[[v]])
+}
+
+all_stages <- c("WP0.5_WP1", "WP1_WP2", "WP2_WP3", "WP3_WP4",
+                "WP4_WP5", "WP5_WP6", "WP6_WP6.5")
+
+df_DB_re <- read.csv(here::here("RE_results", "NBack_re.csv"),
+                     stringsAsFactors = FALSE)
+df_ST_re <- read.csv(here::here("RE_results", "Stroop_re.csv"),
+                     stringsAsFactors = FALSE)
+
+dat_all <- flight_data %>%
+  filter(stage %in% all_stages) %>%
+  left_join(df_DB_re, by = "ID") %>%
+  left_join(df_ST_re, by = "ID") %>%
+  mutate(stage = factor(stage, levels = all_stages))
+
+cat("分析数据:", nrow(dat_all), "行；", dplyr::n_distinct(dat_all$ID), "名被试\n")
+```
+
+## 3. 模型拟合
+
+```{r fit}
+c_formula <- paste(
+  c("session_num + is_hard * stage",
+    paste0("is_hard * ", COG_VARS),
+    paste0("stage * ", COG_VARS),
+    "(1 + session_num + is_hard + stage | ID)"),
+  collapse = " + "
+)
+
+fit_c <- function(dv) {
+  lmer(as.formula(paste(dv, "~", c_formula)), data = dat_all, REML = TRUE,
+       control = lmerControl(optimizer = "bobyqa",
+                             optCtrl = list(maxfun = 2e5)))
+}
+
+models <- lapply(DVS, fit_c)
+
+get_key <- function(m, dv) {
+  s <- summary(m)$coefficients
+  terms <- paste0("is_hard:", COG_VARS)
+  data.frame(
+    DV = dv, term = terms,
+    estimate = s[terms, "Estimate"],
+    std.error = s[terms, "Std. Error"],
+    df = s[terms, "df"],
+    t.value = s[terms, "t value"],
+    p.value = s[terms, "Pr(>|t|)"],
+    nobs = nobs(m),
+    n_ID = length(unique(m@frame$ID)),
+    singular = isSingular(m),
+    stringsAsFactors = FALSE
+  )
+}
+
+key_res <- bind_rows(lapply(names(models), function(dv) {
+  get_key(models[[dv]], unname(DVS[[dv]]))
+}))
+
+all_coef <- bind_rows(lapply(names(models), function(dv) {
+  s <- summary(models[[dv]])$coefficients
+  data.frame(
+    DV = unname(DVS[[dv]]),
+    term = rownames(s),
+    estimate = s[, "Estimate"],
+    std.error = s[, "Std. Error"],
+    df = s[, "df"],
+    t.value = s[, "t value"],
+    p.value = s[, "Pr(>|t|)"],
+    stringsAsFactors = FALSE
+  )
+}))
+
+dir.create("analysis_outputs", showWarnings = FALSE)
+write.csv(key_res, file.path("analysis_outputs", "main_C_key_interactions.csv"),
+          row.names = FALSE)
+write.csv(all_coef, file.path("analysis_outputs", "main_C_fixed_effects.csv"),
+          row.names = FALSE)
+
+status <- key_res %>%
+  distinct(DV, nobs, n_ID, singular)
+knitr::kable(status, caption = "模型运行状态")
+```
+
+## 4. 关键交互
+
+```{r key-table}
+fmt_p <- function(p) {
+  ifelse(is.na(p), "NA",
+         ifelse(p < .001, "<.001", sub("^0", "", sprintf("%.3f", p))))
+}
+
+key_tab <- key_res %>%
+  mutate(cell = sprintf("%.3f (SE = %.3f), p = %s",
+                        estimate, std.error, fmt_p(p.value))) %>%
+  select(DV, term, cell) %>%
+  tidyr::pivot_wider(names_from = DV, values_from = cell)
+
+key_tab <- key_tab[match(paste0("is_hard:", COG_VARS), key_tab$term), ]
+key_tab$term <- sub("^is_hard:", "is_hard × ", key_tab$term)
+key_tab <- key_tab[, c("term", unname(DVS)), drop = FALSE]
+names(key_tab) <- c("Interaction", "path_rmse (primary)", "normalize_deviation (secondary)")
+
+print(knitr::kable(key_tab, align = "l"))
+```
