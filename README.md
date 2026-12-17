@@ -59,6 +59,8 @@ Flight Recorder 逐帧数据的整理脚本，将原始飞行 CSV 转换为飞�
   - `Main_FT_Cog.Rmd`：结构 C；`path_rmse` 为主要 DV，`normalize_deviation` 为次要 DV；四个认知变量；L1~T2；全部 7 个 stage。
 - 敏感性分析：
   - `sensitivity_analysis.Rmd`：A–F 结构、四个/两个认知变量、WP3 前后 stage 范围。
+- 图形：
+  - `Plot_is_hardxN_dual_condi.R`：重拟合主分析 `path_rmse` 的 C 模型，在参考阶段 WP0.5_WP1、平均 session 和其他认知斜率均值处绘制 `is_hard × N_dual_condi` 简单斜率，输出工作区根目录的 `is_hardxN_dual_condi.tiff`。
 - 数据：
   - `Final_data/ft_data_long_cutting_distance.csv`
   - `Final_data/Nback_full.csv`
